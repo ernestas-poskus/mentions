@@ -19,7 +19,7 @@ with the caller.
 
 ```toml
 [dependencies]
-mentions = "0.1"
+mentions = "0.1.2"
 ```
 
 ## Quick start
@@ -74,8 +74,29 @@ The cross-field rule `start <= end` is exposed separately as
 `FileRangeMention::validate_ordering`, because a derive cannot express it.
 
 This is **syntax validation only**. Whether a path may be read, and from which
-root, is the caller's decision — resolving mentions is deliberately not part of
-this crate.
+root, stays the caller's decision.
+
+## Resolving against a directory
+
+`Mention::resolve(base)` is the optional next step. It validates the mention,
+expands a leading `~` from `HOME`, joins a relative path onto `base`, and
+checks that the target is a file (`@a.rs`, `@a.rs:3`, `@a.rs:3-9`) or a
+directory (`@docs/`). Globs come back as `ResolveError::Glob`, so expanding them
+stays the caller's choice. `resolve_all(text, base)` resolves every path-shaped
+mention in a text and keeps each byte range. It skips handles such as
+`@alice`, using `Mention::looks_like_path()`.
+
+```rust
+let base = std::env::current_dir().unwrap();
+for (range, result) in mentions::resolve_all("see @Cargo.toml, thanks @alice", &base) {
+    match result {
+        Ok(found) => println!("{range:?} -> {}", found.path.display()),
+        Err(error) => eprintln!("{error}"),
+    }
+}
+```
+
+Resolution reads only file metadata. It never opens or reads a file.
 
 ## API
 
@@ -87,6 +108,10 @@ this crate.
 | `Mention` | `File`, `Directory`, `FileLine`, `FileRange`, `Glob` |
 | `Mention::path()` | the referenced path, or the glob pattern |
 | `Mention::validate()` | validator-derived syntax validation |
+| `Mention::looks_like_path()` | a path rather than a handle like `@alice` |
+| `Mention::lines()` | the inclusive 1-based lines of a line or range mention |
+| `Mention::resolve(&Path) -> Result<Resolved, ResolveError>` | absolute path, existence and kind check |
+| `resolve_all(&str, &Path)` | resolve every path-shaped mention, with byte ranges |
 
 ## Design notes
 

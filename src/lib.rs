@@ -34,6 +34,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod resolve;
+
+pub use resolve::{resolve_all, Kind, ResolveError, Resolved};
+
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
