@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use crate::{parse, Mention};
 
 /// What a resolved mention names on disk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Kind {
     /// A regular file (or a link to one).
@@ -22,7 +22,7 @@ pub enum Kind {
 }
 
 /// A mention whose path exists and has the kind the mention asked for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct Resolved {
     /// The mention as parsed.

@@ -50,7 +50,7 @@ use winnow::token::{one_of, take_till};
 use winnow::{ModalResult, Parser};
 
 /// A single parsed `@`-mention.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Mention {
     /// `@path/to/file`
     File(FileMention),
@@ -104,7 +104,7 @@ impl fmt::Display for Mention {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Mention::File(m) => write!(f, "@{}", m.path),
-            Mention::Directory(m) => write!(f, "@{}/", m.path),
+            Mention::Directory(m) => write!(f, "@{}/", m.path.trim_end_matches('/')),
             Mention::FileLine(m) => write!(f, "@{}:{}", m.path, m.line),
             Mention::FileRange(m) => write!(f, "@{}:{}-{}", m.path, m.start, m.end),
             Mention::Glob(m) => write!(f, "@{}", m.pattern),
@@ -112,8 +112,38 @@ impl fmt::Display for Mention {
     }
 }
 
+impl From<FileMention> for Mention {
+    fn from(m: FileMention) -> Self {
+        Self::File(m)
+    }
+}
+
+impl From<DirectoryMention> for Mention {
+    fn from(m: DirectoryMention) -> Self {
+        Self::Directory(m)
+    }
+}
+
+impl From<FileLineMention> for Mention {
+    fn from(m: FileLineMention) -> Self {
+        Self::FileLine(m)
+    }
+}
+
+impl From<FileRangeMention> for Mention {
+    fn from(m: FileRangeMention) -> Self {
+        Self::FileRange(m)
+    }
+}
+
+impl From<GlobMention> for Mention {
+    fn from(m: GlobMention) -> Self {
+        Self::Glob(m)
+    }
+}
+
 /// `@path/to/file`
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Validate)]
 pub struct FileMention {
     /// Path exactly as written after `@` (no leading `@`; `~` is preserved).
     #[validate(length(min = 1), custom(function = "validate_safe_path"))]
@@ -121,7 +151,7 @@ pub struct FileMention {
 }
 
 /// `@path/to/dir/` (trailing slash)
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Validate)]
 pub struct DirectoryMention {
     /// Directory path without the trailing slash.
     #[validate(length(min = 1), custom(function = "validate_safe_path"))]
@@ -129,7 +159,7 @@ pub struct DirectoryMention {
 }
 
 /// `@path/to/file:LINE`
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Validate)]
 pub struct FileLineMention {
     /// Path of the referenced file.
     #[validate(length(min = 1), custom(function = "validate_safe_path"))]
@@ -140,7 +170,7 @@ pub struct FileLineMention {
 }
 
 /// `@path/to/file:START-END`
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Validate)]
 pub struct FileRangeMention {
     /// Path of the referenced file.
     #[validate(length(min = 1), custom(function = "validate_safe_path"))]
@@ -184,7 +214,7 @@ impl FileRangeMention {
 }
 
 /// `@path/**/*.rs`
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Validate)]
 pub struct GlobMention {
     /// Glob pattern, including its `*`, `?` or `[` metacharacters.
     #[validate(length(min = 1), custom(function = "validate_safe_path"))]
@@ -246,7 +276,7 @@ pub fn parse(text: &str) -> Vec<(Range<usize>, Mention)> {
         let mut c = candidate;
         if let Ok(m) = parse_mention(&mut c) {
             let consumed = candidate.len() - c.len();
-            out.push((base + idx..base + idx + consumed, m));
+            out.push((abs..abs + consumed, m));
             rest = &rest[idx + consumed..];
             base += idx + consumed;
         } else {
@@ -289,7 +319,7 @@ fn parse_mention(input: &mut &str) -> ModalResult<Mention> {
     let home = opt(one_of('~')).parse_next(input)?;
     let raw: &str = take_till(1.., |c: char| c.is_whitespace()).parse_next(input)?;
     let trimmed = trim_trailing_punct(raw);
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.bytes().all(|b| b == b'@') {
         return Err(backtrack());
     }
     // Un-consume trailing punctuation so the returned byte range excludes it
@@ -765,5 +795,76 @@ mod tests {
             end: 5,
         };
         assert!(reversed.validate_ordering().is_err());
+    }
+
+    #[test]
+    fn repeated_at_tokens_and_diff_hunk_headers_are_ignored() {
+        let diff = "@@ -10,4 +10,5 @@ fn main() {}";
+        assert!(parse_mentions(diff).is_empty());
+        assert_eq!(strip_mentions(diff), diff);
+        assert!(parse_mentions("@@ @@@ @@@@").is_empty());
+
+        let mixed = "@@ -1,2 +1,2 @@ see @src/lib.rs";
+        assert_eq!(
+            parse_mentions(mixed),
+            vec![Mention::File(FileMention {
+                path: "src/lib.rs".into()
+            })]
+        );
+    }
+
+    #[test]
+    fn directory_display_does_not_double_trailing_slash() {
+        let dir = Mention::from(DirectoryMention {
+            path: "docs/".into(),
+        });
+        assert_eq!(dir.to_string(), "@docs/");
+    }
+
+    #[test]
+    fn mentions_are_hashable_and_convertible_from_variants() {
+        use std::collections::HashSet;
+
+        let mut set: HashSet<Mention> = HashSet::new();
+        set.insert(
+            FileMention {
+                path: "a.rs".into(),
+            }
+            .into(),
+        );
+        set.insert(
+            FileMention {
+                path: "a.rs".into(),
+            }
+            .into(),
+        );
+        set.insert(
+            DirectoryMention {
+                path: "docs".into(),
+            }
+            .into(),
+        );
+        set.insert(
+            FileLineMention {
+                path: "a.rs".into(),
+                line: 1,
+            }
+            .into(),
+        );
+        set.insert(
+            FileRangeMention {
+                path: "a.rs".into(),
+                start: 1,
+                end: 2,
+            }
+            .into(),
+        );
+        set.insert(
+            GlobMention {
+                pattern: "*.rs".into(),
+            }
+            .into(),
+        );
+        assert_eq!(set.len(), 5);
     }
 }
