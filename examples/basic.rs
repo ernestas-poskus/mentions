@@ -19,7 +19,7 @@ fn main() {
     assert!(matches!(parsed[0], Mention::FileRange(_)));
     assert!(matches!(parsed[1], Mention::Directory(_)));
 
-    // Validation is syntax-only: this crate does not resolve paths.
+    // Validation is syntax-only; resolving against a base directory is opt-in.
     let ok = Mention::File(mentions::FileMention {
         path: "src/lib.rs".into(),
     });

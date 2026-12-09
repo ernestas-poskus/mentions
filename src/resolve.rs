@@ -75,6 +75,18 @@ pub enum ResolveError {
         /// The mention.
         mention: Mention,
     },
+    /// Filesystem metadata lookup failed for a reason other than a missing
+    /// path (for example, permission denied).
+    Io {
+        /// The mention.
+        mention: Mention,
+        /// The path that was checked.
+        path: PathBuf,
+        /// The underlying OS error kind.
+        kind: std::io::ErrorKind,
+        /// Human-readable error message.
+        message: String,
+    },
 }
 
 impl ResolveError {
@@ -86,23 +98,33 @@ impl ResolveError {
             | Self::NotAFile { mention, .. }
             | Self::NotADirectory { mention, .. }
             | Self::Glob { mention }
-            | Self::Home { mention } => mention,
+            | Self::Home { mention }
+            | Self::Io { mention, .. } => mention,
         }
     }
 }
 
 impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let token = self.mention().path();
+        let mention = self.mention();
         match self {
-            Self::Invalid { errors, .. } => write!(f, "@{token} is not a valid mention: {errors}"),
-            Self::Missing { path, .. } => write!(f, "@{token}: {} does not exist", path.display()),
-            Self::NotAFile { path, .. } => write!(f, "@{token}: {} is not a file", path.display()),
-            Self::NotADirectory { path, .. } => {
-                write!(f, "@{token}: {} is not a directory", path.display())
+            Self::Invalid { errors, .. } => {
+                write!(f, "{mention} is not a valid mention: {errors}")
             }
-            Self::Glob { .. } => write!(f, "@{token} is a glob and is not resolved"),
-            Self::Home { .. } => write!(f, "@{token}: HOME is not set"),
+            Self::Missing { path, .. } => {
+                write!(f, "{mention}: {} does not exist", path.display())
+            }
+            Self::NotAFile { path, .. } => {
+                write!(f, "{mention}: {} is not a file", path.display())
+            }
+            Self::NotADirectory { path, .. } => {
+                write!(f, "{mention}: {} is not a directory", path.display())
+            }
+            Self::Glob { .. } => write!(f, "{mention} is a glob and is not resolved"),
+            Self::Home { .. } => write!(f, "{mention}: HOME is not set"),
+            Self::Io { path, message, .. } => {
+                write!(f, "{mention}: {}: {message}", path.display())
+            }
         }
     }
 }
@@ -112,7 +134,7 @@ impl std::error::Error for ResolveError {}
 impl Mention {
     /// Whether the mention reads as a path rather than a handle such as
     /// `@alice`: a directory, glob or line mention, or a file mention with a
-    /// `/`, a leading `~`, or a `.` in its last segment.
+    /// `/`, a standalone `~`, or a `.` in its last segment.
     ///
     /// # Examples
     ///
@@ -127,12 +149,7 @@ impl Mention {
         match self {
             Mention::File(file) => {
                 let path = file.path.as_str();
-                path.contains('/')
-                    || path.starts_with('~')
-                    || path
-                        .rsplit('/')
-                        .next()
-                        .is_some_and(|last| last.contains('.'))
+                path.contains('/') || path == "~" || path.contains('.')
             }
             _ => true,
         }
@@ -193,15 +210,43 @@ impl Mention {
             Mention::Directory(_) => Kind::Directory,
             _ => Kind::File,
         };
-        let found = match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_dir() => Kind::Directory,
-            Ok(_) => Kind::File,
-            Err(_) => {
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
                 return Err(ResolveError::Missing {
                     mention: self.clone(),
                     path,
-                })
+                });
             }
+            Err(err) => {
+                return Err(ResolveError::Io {
+                    mention: self.clone(),
+                    path,
+                    kind: err.kind(),
+                    message: err.to_string(),
+                });
+            }
+        };
+        let found = if meta.is_dir() {
+            Kind::Directory
+        } else if meta.is_file() {
+            Kind::File
+        } else {
+            return Err(match wanted {
+                Kind::File => ResolveError::NotAFile {
+                    mention: self.clone(),
+                    path,
+                },
+                Kind::Directory => ResolveError::NotADirectory {
+                    mention: self.clone(),
+                    path,
+                },
+            });
         };
         match (wanted, found) {
             (Kind::File, Kind::Directory) => Err(ResolveError::NotAFile {
@@ -222,14 +267,22 @@ impl Mention {
 
     fn absolute(&self, base: &Path) -> Result<PathBuf, ResolveError> {
         let written = self.path();
-        let expanded = match written.strip_prefix('~') {
-            Some(rest) => {
-                let home = std::env::var_os("HOME").ok_or_else(|| ResolveError::Home {
+        let expanded = if written == "~" {
+            let home = std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| ResolveError::Home {
                     mention: self.clone(),
                 })?;
-                PathBuf::from(home).join(rest.trim_start_matches('/'))
-            }
-            None => PathBuf::from(written),
+            PathBuf::from(home)
+        } else if let Some(rest) = written.strip_prefix("~/") {
+            let home = std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| ResolveError::Home {
+                    mention: self.clone(),
+                })?;
+            PathBuf::from(home).join(rest.trim_start_matches('/'))
+        } else {
+            PathBuf::from(written)
         };
         Ok(if expanded.is_absolute() {
             expanded

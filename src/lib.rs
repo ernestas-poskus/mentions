@@ -38,6 +38,7 @@ mod resolve;
 
 pub use resolve::{resolve_all, Kind, ResolveError, Resolved};
 
+use std::fmt;
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
@@ -95,6 +96,18 @@ impl Mention {
             Mention::FileLine(m) => &m.path,
             Mention::FileRange(m) => &m.path,
             Mention::Glob(m) => &m.pattern,
+        }
+    }
+}
+
+impl fmt::Display for Mention {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Mention::File(m) => write!(f, "@{}", m.path),
+            Mention::Directory(m) => write!(f, "@{}/", m.path),
+            Mention::FileLine(m) => write!(f, "@{}:{}", m.path, m.line),
+            Mention::FileRange(m) => write!(f, "@{}:{}-{}", m.path, m.start, m.end),
+            Mention::Glob(m) => write!(f, "@{}", m.pattern),
         }
     }
 }
@@ -174,12 +187,12 @@ impl FileRangeMention {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
 pub struct GlobMention {
     /// Glob pattern, including its `*`, `?` or `[` metacharacters.
-    #[validate(length(min = 1), custom(function = "validate_safe_pattern"))]
+    #[validate(length(min = 1), custom(function = "validate_safe_path"))]
     pub pattern: String,
 }
 
-/// Reject NUL bytes and `..` traversal segments. Containment against the
-/// filesystem containment is the caller's responsibility — this crate validates syntax.
+/// Reject NUL bytes and `..` traversal segments. Filesystem containment is the
+/// caller's responsibility — this crate validates syntax.
 fn validate_safe_path(path: &str) -> Result<(), ValidationError> {
     if path.contains('\0') {
         return Err(ValidationError::new("nul_byte"));
@@ -189,14 +202,6 @@ fn validate_safe_path(path: &str) -> Result<(), ValidationError> {
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return Err(ValidationError::new("parent_dir_traversal"));
-    }
-    Ok(())
-}
-
-/// A glob pattern must be non-empty (length rule) and NUL-free.
-fn validate_safe_pattern(pattern: &str) -> Result<(), ValidationError> {
-    if pattern.contains('\0') {
-        return Err(ValidationError::new("nul_byte"));
     }
     Ok(())
 }
@@ -224,9 +229,10 @@ pub fn parse(text: &str) -> Vec<(Range<usize>, Mention)> {
     let mut base = 0usize;
     while let Some(idx) = rest.find('@') {
         // A mention starts only at the beginning of the text or after
-        // whitespace — `bob@example.com` is prose, not a mention.
-        let boundary = idx == 0
-            || rest[..idx]
+        // whitespace — `bob@example.com` and `foo@@bar` are prose, not mentions.
+        let abs = base + idx;
+        let boundary = abs == 0
+            || text[..abs]
                 .chars()
                 .next_back()
                 .is_some_and(|c| c.is_whitespace());
@@ -282,7 +288,7 @@ fn parse_mention(input: &mut &str) -> ModalResult<Mention> {
     one_of('@').parse_next(input)?;
     let home = opt(one_of('~')).parse_next(input)?;
     let raw: &str = take_till(1.., |c: char| c.is_whitespace()).parse_next(input)?;
-    let trimmed = raw.trim_end_matches(TRAILING_PUNCT);
+    let trimmed = trim_trailing_punct(raw);
     if trimmed.is_empty() {
         return Err(backtrack());
     }
@@ -299,19 +305,40 @@ fn parse_mention(input: &mut &str) -> ModalResult<Mention> {
     classify(&path)
 }
 
+/// Trim trailing sentence punctuation, preserving a closing `]` that balances
+/// an earlier `[` in a glob character class (for example `@src/file_[0-9]`).
+fn trim_trailing_punct(mut s: &str) -> &str {
+    while let Some(last) = s.chars().next_back() {
+        if !TRAILING_PUNCT.contains(&last) {
+            break;
+        }
+        if last == ']' {
+            let prefix = &s[..s.len() - 1];
+            let opens = prefix.bytes().filter(|&b| b == b'[').count();
+            let closes = prefix.bytes().filter(|&b| b == b']').count();
+            if opens > closes {
+                break;
+            }
+        }
+        s = &s[..s.len() - last.len_utf8()];
+    }
+    s
+}
+
 /// Classify an extracted (punctuation-trimmed) path token.
 fn classify(path: &str) -> ModalResult<Mention> {
-    if let Some(dir) = path.strip_suffix('/') {
+    if path.contains(['*', '?', '[']) {
+        return Ok(Mention::Glob(GlobMention {
+            pattern: path.to_string(),
+        }));
+    }
+    if path.ends_with('/') {
+        let dir = path.trim_end_matches('/');
         if dir.is_empty() {
             return Err(backtrack());
         }
         return Ok(Mention::Directory(DirectoryMention {
             path: dir.to_string(),
-        }));
-    }
-    if path.contains(['*', '?', '[']) {
-        return Ok(Mention::Glob(GlobMention {
-            pattern: path.to_string(),
         }));
     }
     if let Some((file, start, end)) = try_line_spec(path) {
@@ -501,5 +528,242 @@ mod tests {
     fn empty_and_bare_at_are_not_mentions() {
         assert!(parse_mentions("ends with @").is_empty());
         assert!(parse_mentions("@/").is_empty(), "root-only dir is invalid");
+        assert!(
+            parse_mentions("@//").is_empty(),
+            "multi-slash root is invalid"
+        );
+        assert!(
+            parse_mentions("@///").is_empty(),
+            "multi-slash root is invalid"
+        );
+    }
+
+    #[test]
+    fn repeated_at_after_non_whitespace_is_not_a_mention() {
+        assert!(parse_mentions("foo@@src/lib.rs").is_empty());
+        assert!(parse_mentions("bob@@example.com").is_empty());
+        assert!(parse_mentions("a@@b").is_empty());
+
+        let text = "foo@@bar @src/lib.rs";
+        let parsed = parse(text);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(&text[parsed[0].0.clone()], "@src/lib.rs");
+    }
+
+    #[test]
+    fn glob_with_trailing_slash_is_glob_not_directory() {
+        let m = parse_mentions("check @src/*/ and @**/");
+        assert_eq!(
+            m,
+            vec![
+                Mention::Glob(GlobMention {
+                    pattern: "src/*/".into()
+                }),
+                Mention::Glob(GlobMention {
+                    pattern: "**/".into()
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn glob_character_class_keeps_closing_bracket() {
+        let text = "match @src/file_[0-9], @src/file_[0-9]] and @src/a.rs]";
+        let parsed = parse(text);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(&text[parsed[0].0.clone()], "@src/file_[0-9]");
+        assert_eq!(
+            parsed[0].1,
+            Mention::Glob(GlobMention {
+                pattern: "src/file_[0-9]".into()
+            })
+        );
+        assert_eq!(&text[parsed[1].0.clone()], "@src/file_[0-9]");
+        assert_eq!(
+            parsed[1].1,
+            Mention::Glob(GlobMention {
+                pattern: "src/file_[0-9]".into()
+            })
+        );
+        assert_eq!(&text[parsed[2].0.clone()], "@src/a.rs");
+        assert_eq!(
+            parsed[2].1,
+            Mention::File(FileMention {
+                path: "src/a.rs".into()
+            })
+        );
+    }
+
+    #[test]
+    fn trailing_slashes_on_directories_are_normalized() {
+        assert_eq!(
+            parse_mentions("@src/routes//"),
+            vec![Mention::Directory(DirectoryMention {
+                path: "src/routes".into()
+            })]
+        );
+        assert_eq!(
+            parse_mentions("@~//"),
+            vec![Mention::Directory(DirectoryMention { path: "~".into() })]
+        );
+    }
+
+    #[test]
+    fn glob_validation_rejects_parent_traversal() {
+        let traversal = Mention::Glob(GlobMention {
+            pattern: "../**/*.rs".into(),
+        });
+        assert!(traversal.validate().is_err());
+
+        let dots_in_name = Mention::Glob(GlobMention {
+            pattern: "foo..bar/*.rs".into(),
+        });
+        assert!(dots_in_name.validate().is_ok());
+    }
+
+    #[test]
+    fn display_formats_all_mention_variants() {
+        assert_eq!(
+            Mention::File(FileMention {
+                path: "src/lib.rs".into()
+            })
+            .to_string(),
+            "@src/lib.rs"
+        );
+        assert_eq!(
+            Mention::Directory(DirectoryMention {
+                path: "docs".into()
+            })
+            .to_string(),
+            "@docs/"
+        );
+        assert_eq!(
+            Mention::FileLine(FileLineMention {
+                path: "src/lib.rs".into(),
+                line: 42
+            })
+            .to_string(),
+            "@src/lib.rs:42"
+        );
+        assert_eq!(
+            Mention::FileRange(FileRangeMention {
+                path: "src/lib.rs".into(),
+                start: 10,
+                end: 20
+            })
+            .to_string(),
+            "@src/lib.rs:10-20"
+        );
+        assert_eq!(
+            Mention::Glob(GlobMention {
+                pattern: "src/**/*.rs".into()
+            })
+            .to_string(),
+            "@src/**/*.rs"
+        );
+    }
+
+    #[test]
+    fn multibyte_utf8_and_whitespace_boundaries() {
+        let text = "café\t@src/a.rs\n检查 @docs/ — done";
+        let parsed = parse(text);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(&text[parsed[0].0.clone()], "@src/a.rs");
+        assert_eq!(&text[parsed[1].0.clone()], "@docs/");
+        assert_eq!(strip_mentions(text), "café\t\n检查  — done");
+    }
+
+    #[test]
+    fn non_numeric_or_malformed_line_specs_stay_files() {
+        let m =
+            parse_mentions("@src/a.rs:abc @src/a.rs:10- @:10 @src/a.rs:99999999999999999999999");
+        assert_eq!(
+            m,
+            vec![
+                Mention::File(FileMention {
+                    path: "src/a.rs:abc".into()
+                }),
+                Mention::File(FileMention {
+                    path: "src/a.rs:10-".into()
+                }),
+                Mention::File(FileMention { path: ":10".into() }),
+                Mention::File(FileMention {
+                    path: "src/a.rs:99999999999999999999999".into()
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn home_path_with_range_and_bare_tilde() {
+        assert!(parse_mentions("@~").is_empty());
+        assert_eq!(
+            parse_mentions("@~/src/a.rs:3-7"),
+            vec![Mention::FileRange(FileRangeMention {
+                path: "~/src/a.rs".into(),
+                start: 3,
+                end: 7,
+            })]
+        );
+    }
+
+    #[test]
+    fn validation_checks_empty_and_nul_across_variants() {
+        assert!(Mention::File(FileMention { path: "".into() })
+            .validate()
+            .is_err());
+        assert!(Mention::Directory(DirectoryMention { path: "".into() })
+            .validate()
+            .is_err());
+        assert!(Mention::Directory(DirectoryMention {
+            path: "../dir".into()
+        })
+        .validate()
+        .is_err());
+        assert!(Mention::FileLine(FileLineMention {
+            path: "a\0.rs".into(),
+            line: 1
+        })
+        .validate()
+        .is_err());
+        assert!(Mention::FileRange(FileRangeMention {
+            path: "a.rs".into(),
+            start: 0,
+            end: 5
+        })
+        .validate()
+        .is_err());
+        assert!(Mention::FileRange(FileRangeMention {
+            path: "a.rs".into(),
+            start: 5,
+            end: 0
+        })
+        .validate()
+        .is_err());
+        assert!(Mention::Glob(GlobMention { pattern: "".into() })
+            .validate()
+            .is_err());
+        assert!(Mention::Glob(GlobMention {
+            pattern: "*.rs\0".into()
+        })
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn range_ordering_allows_equal_and_rejects_reversed() {
+        let single = FileRangeMention {
+            path: "a.rs".into(),
+            start: 5,
+            end: 5,
+        };
+        assert!(single.validate_ordering().is_ok());
+
+        let reversed = FileRangeMention {
+            path: "a.rs".into(),
+            start: 6,
+            end: 5,
+        };
+        assert!(reversed.validate_ordering().is_err());
     }
 }

@@ -33,7 +33,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Tests (offline; a fake `nono` stands in for the binary)
+      - name: Tests
         run: cargo nextest run --status-level fail
 
       - name: Doc-tests

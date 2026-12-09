@@ -11,9 +11,8 @@ place.
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 `@`-mentions are the convention many AI coding tools use to attach context to a
-prompt. This crate is the syntax layer only: it extracts and validates the
-tokens; resolving them against a filesystem and deciding what may be read stay
-with the caller.
+prompt. Parsing is syntax-only, with optional path resolution against a base
+directory; deciding what may be read stays with the caller.
 
 ## Install
 

@@ -176,3 +176,212 @@ fn resolve_all_skips_prose_handles() {
     assert!(results[0].1.is_ok(), "src/lib.rs exists: {results:?}");
     assert!(results[1].1.is_ok(), "docs/ exists: {results:?}");
 }
+
+#[test]
+fn tilde_prefixed_name_is_not_expanded_to_home() {
+    let base = tree();
+
+    let handle = mention("@~alice");
+    assert!(
+        !handle.looks_like_path(),
+        "`~alice` is not a `~/...` home path"
+    );
+
+    let error = mention("@~alice/file.rs")
+        .resolve(base.path())
+        .expect_err("missing relative path");
+    assert!(
+        matches!(
+            error,
+            ResolveError::Missing { ref path, .. } if path == &base.path().join("~alice/file.rs")
+        ),
+        "must join onto base, not HOME: {error:?}"
+    );
+}
+
+#[test]
+fn glob_traversal_is_invalid() {
+    let base = tree();
+
+    let error = mention("@../*.rs")
+        .resolve(base.path())
+        .expect_err("glob traversal must be rejected");
+
+    assert!(
+        matches!(error, ResolveError::Invalid { .. }),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn glob_with_trailing_slash_returns_glob_error() {
+    let base = tree();
+
+    let error = mention("@src/*/")
+        .resolve(base.path())
+        .expect_err("directory glob must not be treated as a literal dir");
+
+    assert!(matches!(error, ResolveError::Glob { .. }), "got {error:?}");
+}
+
+#[test]
+fn path_through_a_file_is_missing() {
+    let base = tree();
+
+    let error = mention("@src/lib.rs/child")
+        .resolve(base.path())
+        .expect_err("child under a regular file does not exist");
+
+    assert!(
+        matches!(error, ResolveError::Missing { .. }),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn error_display_preserves_full_mention_syntax() {
+    let base = tree();
+
+    let reversed = mention("@src/lib.rs:9-2")
+        .resolve(base.path())
+        .expect_err("reversed range");
+    assert!(
+        reversed.to_string().starts_with("@src/lib.rs:9-2 "),
+        "got: {reversed}"
+    );
+
+    let not_dir = mention("@src/lib.rs/")
+        .resolve(base.path())
+        .expect_err("not a dir");
+    assert!(
+        not_dir.to_string().starts_with("@src/lib.rs/: "),
+        "got: {not_dir}"
+    );
+
+    let not_file = mention("@docs:3")
+        .resolve(base.path())
+        .expect_err("not a file");
+    assert!(
+        not_file.to_string().starts_with("@docs:3: "),
+        "got: {not_file}"
+    );
+}
+
+#[test]
+fn line_and_range_mentions_resolve_existing_files() {
+    let base = tree();
+
+    let line = mention("@src/lib.rs:1")
+        .resolve(base.path())
+        .expect("line mention must resolve");
+    assert_eq!(line.kind, Kind::File);
+    assert_eq!(line.mention.lines(), Some(1..=1));
+
+    let range = mention("@src/lib.rs:1-3")
+        .resolve(base.path())
+        .expect("range mention must resolve");
+    assert_eq!(range.kind, Kind::File);
+    assert_eq!(range.mention.lines(), Some(1..=3));
+}
+
+#[test]
+fn directory_mention_resolves_existing_directory() {
+    let base = tree();
+
+    let resolved = mention("@docs/")
+        .resolve(base.path())
+        .expect("docs/ must resolve");
+    assert_eq!(resolved.kind, Kind::Directory);
+    assert_eq!(resolved.path, base.path().join("docs"));
+    assert_eq!(resolved.mention.lines(), None);
+}
+
+#[test]
+fn zero_line_is_invalid() {
+    let base = tree();
+
+    let error = mention("@src/lib.rs:0")
+        .resolve(base.path())
+        .expect_err("line 0 must be rejected");
+    assert!(
+        matches!(error, ResolveError::Invalid { .. }),
+        "got {error:?}"
+    );
+    assert_eq!(error.mention().path(), "src/lib.rs");
+}
+
+#[test]
+fn resolve_all_preserves_ranges_for_ok_and_err_results() {
+    let base = tree();
+    let text = "check @src/lib.rs and @src/missing.rs, cc @bob";
+
+    let results = resolve_all(text, base.path());
+    assert_eq!(results.len(), 2);
+    assert_eq!(&text[results[0].0.clone()], "@src/lib.rs");
+    assert!(results[0].1.is_ok());
+    assert_eq!(&text[results[1].0.clone()], "@src/missing.rs");
+    assert!(matches!(results[1].1, Err(ResolveError::Missing { .. })));
+}
+
+#[test]
+fn looks_like_path_distinguishes_handles_from_paths() {
+    assert!(!mention("@alice").looks_like_path());
+    assert!(mention("@src/lib.rs").looks_like_path());
+    assert!(mention("@Cargo.toml").looks_like_path());
+    assert!(mention("@docs/").looks_like_path());
+    assert!(mention("@src/lib.rs:1").looks_like_path());
+    assert!(mention("@src/lib.rs:1-2").looks_like_path());
+    assert!(mention("@*.rs").looks_like_path());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_resolve_to_their_target_kind() {
+    use std::os::unix::fs::symlink;
+
+    let base = tree();
+    symlink(base.path().join("src/lib.rs"), base.path().join("link.rs")).expect("file symlink");
+    symlink(base.path().join("docs"), base.path().join("docs-link")).expect("dir symlink");
+
+    let file = mention("@link.rs")
+        .resolve(base.path())
+        .expect("file symlink resolves");
+    assert_eq!(file.kind, Kind::File);
+
+    let dir = mention("@docs-link/")
+        .resolve(base.path())
+        .expect("dir symlink resolves");
+    assert_eq!(dir.kind, Kind::Directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_parent_directory_returns_io_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = tree();
+    let locked = base.path().join("locked");
+    std::fs::create_dir(&locked).expect("locked dir");
+    std::fs::write(locked.join("secret.rs"), "").expect("secret file");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
+
+    let result = mention("@locked/secret.rs").resolve(base.path());
+
+    // Restore permissions before asserting so TempDir cleans up cleanly.
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("chmod 755");
+
+    // Root ignores 000 permissions, so only assert Io when access was denied.
+    if let Err(error) = result {
+        assert!(
+            matches!(
+                error,
+                ResolveError::Io {
+                    kind: std::io::ErrorKind::PermissionDenied,
+                    ..
+                }
+            ),
+            "expected Io(PermissionDenied), got {error:?}"
+        );
+        assert!(error.to_string().starts_with("@locked/secret.rs: "));
+    }
+}
