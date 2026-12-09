@@ -316,7 +316,7 @@ pub fn strip_mentions(text: &str) -> String {
 fn parse_mention(input: &mut &str) -> ModalResult<Mention> {
     let before = *input;
     one_of('@').parse_next(input)?;
-    let home = opt(one_of('~')).parse_next(input)?;
+    let _ = opt(one_of('~')).parse_next(input)?;
     let raw: &str = take_till(1.., |c: char| c.is_whitespace()).parse_next(input)?;
     let trimmed = trim_trailing_punct(raw);
     if trimmed.is_empty() || trimmed.bytes().all(|b| b == b'@') {
@@ -325,27 +325,30 @@ fn parse_mention(input: &mut &str) -> ModalResult<Mention> {
     // Un-consume trailing punctuation so the returned byte range excludes it
     // (the token stops before the comma/period that follows it in prose).
     let give_back = raw.len() - trimmed.len();
-    let consumed = before.len() - input.len();
-    *input = &before[consumed - give_back..];
-    let path = if home.is_some() {
-        format!("~{trimmed}")
-    } else {
-        trimmed.to_string()
-    };
-    classify(&path)
+    let end = before.len() - input.len() - give_back;
+    *input = &before[end..];
+    classify(&before['@'.len_utf8()..end])
 }
 
-/// Trim trailing sentence punctuation, preserving a closing `]` that balances
-/// an earlier `[` in a glob character class (for example `@src/file_[0-9]`).
+/// Trim trailing sentence punctuation, preserving a closing `)`, `]`, or `}`
+/// that balances an earlier opening delimiter in the token (for example
+/// `@src/file_[0-9]`, `@src/**/*.{ts,tsx}`, or `@src/copy(1)`).
 fn trim_trailing_punct(mut s: &str) -> &str {
     while let Some(last) = s.chars().next_back() {
         if !TRAILING_PUNCT.contains(&last) {
             break;
         }
-        if last == ']' {
+        let opener = match last {
+            ')' => Some(b'('),
+            ']' => Some(b'['),
+            '}' => Some(b'{'),
+            _ => None,
+        };
+        if let Some(open) = opener {
+            let close = last as u8;
             let prefix = &s[..s.len() - 1];
-            let opens = prefix.bytes().filter(|&b| b == b'[').count();
-            let closes = prefix.bytes().filter(|&b| b == b']').count();
+            let opens = prefix.bytes().filter(|&b| b == open).count();
+            let closes = prefix.bytes().filter(|&b| b == close).count();
             if opens > closes {
                 break;
             }
@@ -866,5 +869,40 @@ mod tests {
             .into(),
         );
         assert_eq!(set.len(), 5);
+    }
+
+    #[test]
+    fn balanced_braces_and_parens_are_preserved_in_tokens() {
+        let text = "check @src/**/*.{ts,tsx}, @src/**/*.{rs,toml}}, @src/copy(1)) and @src/a.rs}";
+        let parsed = parse(text);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(&text[parsed[0].0.clone()], "@src/**/*.{ts,tsx}");
+        assert_eq!(
+            parsed[0].1,
+            Mention::Glob(GlobMention {
+                pattern: "src/**/*.{ts,tsx}".into()
+            })
+        );
+        assert_eq!(&text[parsed[1].0.clone()], "@src/**/*.{rs,toml}");
+        assert_eq!(
+            parsed[1].1,
+            Mention::Glob(GlobMention {
+                pattern: "src/**/*.{rs,toml}".into()
+            })
+        );
+        assert_eq!(&text[parsed[2].0.clone()], "@src/copy(1)");
+        assert_eq!(
+            parsed[2].1,
+            Mention::File(FileMention {
+                path: "src/copy(1)".into()
+            })
+        );
+        assert_eq!(&text[parsed[3].0.clone()], "@src/a.rs");
+        assert_eq!(
+            parsed[3].1,
+            Mention::File(FileMention {
+                path: "src/a.rs".into()
+            })
+        );
     }
 }

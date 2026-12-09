@@ -267,22 +267,26 @@ impl Mention {
 
     fn absolute(&self, base: &Path) -> Result<PathBuf, ResolveError> {
         let written = self.path();
-        let expanded = if written == "~" {
-            let home = std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| ResolveError::Home {
-                    mention: self.clone(),
-                })?;
-            PathBuf::from(home)
-        } else if let Some(rest) = written.strip_prefix("~/") {
-            let home = std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| ResolveError::Home {
-                    mention: self.clone(),
-                })?;
-            PathBuf::from(home).join(rest.trim_start_matches('/'))
+        let home_rest = if written == "~" {
+            Some("")
         } else {
-            PathBuf::from(written)
+            written.strip_prefix("~/")
+        };
+        let expanded = match home_rest {
+            Some(rest) => {
+                let home = std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| ResolveError::Home {
+                        mention: self.clone(),
+                    })?;
+                let rest = rest.trim_start_matches('/');
+                if rest.is_empty() {
+                    PathBuf::from(home)
+                } else {
+                    PathBuf::from(home).join(rest)
+                }
+            }
+            None => PathBuf::from(written),
         };
         Ok(if expanded.is_absolute() {
             expanded

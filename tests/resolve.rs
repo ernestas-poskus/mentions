@@ -385,3 +385,25 @@ fn unreadable_parent_directory_returns_io_error() {
         assert!(error.to_string().starts_with("@locked/secret.rs: "));
     }
 }
+
+#[test]
+fn brace_glob_returns_glob_error_with_full_pattern() {
+    let base = tree();
+
+    let error = mention("@src/**/*.{ts,tsx}")
+        .resolve(base.path())
+        .expect_err("brace glob is not expanded");
+
+    assert!(matches!(error, ResolveError::Glob { .. }), "got {error:?}");
+    assert_eq!(error.mention().path(), "src/**/*.{ts,tsx}");
+}
+
+#[test]
+fn resolved_values_can_be_deduplicated_in_a_hash_set() {
+    use std::collections::HashSet;
+
+    let base = tree();
+    let results = resolve_all("read @src/lib.rs and @src/lib.rs again", base.path());
+    let unique: HashSet<_> = results.into_iter().map(|(_, r)| r.unwrap()).collect();
+    assert_eq!(unique.len(), 1);
+}
